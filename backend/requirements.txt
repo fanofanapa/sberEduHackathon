@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+python-dotenv
+httpx
+python-multipart
+python-docx
+pypdf2
+reportlab
+pytesseract
+Pillow
