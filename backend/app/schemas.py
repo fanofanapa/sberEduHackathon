@@ -1,6 +1,93 @@
 from pydantic import BaseModel, Field, field_validator
 
 
+# ============================================================
+# LLM response schemas — used for structured JSON output
+# ============================================================
+
+class LLMVariant(BaseModel):
+    """Schema for a single variant inside the LLM generation response."""
+    number: int = Field(..., description="Variant number starting from 1")
+    task: str = Field(..., min_length=1, description="Full text of the variant task")
+    answer: str | list[str] | None = None
+
+    @field_validator("answer")
+    @classmethod
+    def normalize_null_answer(cls, value: str | list[str] | None) -> str | list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, list):
+            return [
+                None if (isinstance(item, str) and item.strip().lower() in ("null", "none", "", "нет", "нет ответа", "n/a"))
+                else item
+                for item in value
+            ]
+        if isinstance(value, str) and value.strip().lower() in ("null", "none", "", "нет", "нет ответа", "n/a"):
+            return None
+        return value
+
+
+class LLMGenerationResponse(BaseModel):
+    """Schema for the LLM response when generating multiple variants."""
+    analysis: str = Field(
+        ...,
+        description="Analysis of the source task: type, didactic goal, variation strategy, difficulty assessment"
+    )
+    variants: list[LLMVariant] = Field(
+        ...,
+        min_length=1,
+        description="List of generated task variants"
+    )
+
+
+class LLMRegenerationResponse(BaseModel):
+    """Schema for the LLM response when regenerating a single variant."""
+    variant: LLMVariant = Field(..., description="The regenerated single variant")
+
+
+class LLMValidationCheck(BaseModel):
+    """Schema for a single validation check inside the LLM validation response."""
+    passed: bool = False
+    score: int = Field(0, ge=0, le=100)
+    detail: str = ""
+
+
+class LLMValidationResponse(BaseModel):
+    """Schema for the LLM response when validating variants.
+
+    Models sometimes return checks as dict[str, bool] instead of dict[str, LLMValidationCheck].
+    We accept both and normalize.
+    """
+    checks: dict[str, LLMValidationCheck] = Field(
+        default_factory=dict,
+        description="Named validation checks (e.g. solvability, difficulty_match, etc.)"
+    )
+    overall_score: int = Field(0, ge=0, le=100)
+    passed: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    recommendations: list[str] = Field(default_factory=list)
+
+    @field_validator("checks", mode="before")
+    @classmethod
+    def normalize_checks(cls, value: dict) -> dict:
+        """Convert dict[str, bool] to dict[str, LLMValidationCheck]."""
+        if not isinstance(value, dict):
+            return value
+        result = {}
+        for key, val in value.items():
+            if isinstance(val, bool):
+                result[key] = LLMValidationCheck(passed=val, score=100 if val else 0, detail="")
+            elif isinstance(val, dict):
+                result[key] = LLMValidationCheck(**val)
+            else:
+                result[key] = val
+        return result
+
+
+# ============================================================
+# Variation types
+# ============================================================
+
 # Allowed variation types per the official task description
 VARIATION_TYPES = [
     "number_replace",        # замена числовых данных
@@ -44,7 +131,27 @@ class GenerateRequest(BaseModel):
 class TaskVariant(BaseModel):
     number: int
     task: str
-    answer: str | None = None
+    answer: str | list[str] | None = None
+
+    @field_validator("answer")
+    @classmethod
+    def normalize_null_answer(cls, value: str | list[str] | None) -> str | list[str] | None:
+        """Convert the string 'null' (which LLMs sometimes return) to None.
+        Also handle cases where a single sub-answer 'null' should be null."""
+        if value is None:
+            return None
+        if isinstance(value, list):
+            # Normalize each element in the list
+            result = []
+            for item in value:
+                if isinstance(item, str) and item.strip().lower() in ("null", "none", "нет", "нет ответа", "n/a", ""):
+                    result.append(None)
+                else:
+                    result.append(item)
+            return result
+        if isinstance(value, str) and value.strip().lower() in ("null", "none", "нет", "нет ответа", "n/a", ""):
+            return None
+        return value
 
 
 class TokenUsage(BaseModel):
@@ -108,6 +215,9 @@ class LibraryTaskCreate(BaseModel):
     grade_level: str = Field(..., min_length=1)
     source_task: str = Field(..., min_length=1)
     with_answers: bool = True
+    note: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    generation_id: int | None = None
 
     @field_validator("subject", "title", "grade_level", "source_task")
     @classmethod
@@ -118,6 +228,24 @@ class LibraryTaskCreate(BaseModel):
         return value
 
 
+class LibraryTaskUpdate(BaseModel):
+    """Fields that can be updated on a library task."""
+    title: str | None = None
+    source_task: str | None = None
+    note: str | None = None
+    tags: list[str] | None = None
+    is_favorite: bool | None = None
+
+    @field_validator("title", "source_task")
+    @classmethod
+    def strip_if_present(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Field must not be empty")
+        return value
+
+
 class LibraryTaskItem(BaseModel):
     id: int
     subject: str
@@ -125,6 +253,10 @@ class LibraryTaskItem(BaseModel):
     grade_level: str
     source_task_preview: str
     created_at: str
+    is_favorite: bool = False
+    generation_id: int | None = None
+    last_generated_at: str | None = None
+    tags: list[str] = []
 
 
 class LibraryTaskDetail(BaseModel):
@@ -135,6 +267,13 @@ class LibraryTaskDetail(BaseModel):
     source_task: str
     with_answers: bool
     created_at: str
+    updated_at: str | None = None
+    is_favorite: bool = False
+    generation_id: int | None = None
+    last_generated_at: str | None = None
+    note: str | None = None
+    tags: list[str] = []
+    variants_count: int | None = None  # from linked generation
 
 
 class ParseFileResponse(BaseModel):
@@ -150,9 +289,25 @@ class LibrarySubjectItem(BaseModel):
     grade_levels: str
 
 
+class LibraryTasksPage(BaseModel):
+    """Paginated response for library tasks by subject."""
+    tasks: list[LibraryTaskItem]
+    total: int
+    page: int
+    per_page: int
+
+
+class LibrarySearchPage(BaseModel):
+    """Paginated response for library search."""
+    tasks: list[LibraryTaskItem]
+    total: int
+    page: int
+    per_page: int
+
+
 class UpdateVariantRequest(BaseModel):
     task: str = Field(..., min_length=1)
-    answer: str | None = None
+    answer: str | list[str] | None = None
 
     @field_validator("task")
     @classmethod
@@ -160,6 +315,21 @@ class UpdateVariantRequest(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("Task text must not be empty")
+        return value
+
+    @field_validator("answer")
+    @classmethod
+    def normalize_null_answer(cls, value: str | list[str] | None) -> str | list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, list):
+            return [
+                None if (isinstance(item, str) and item.strip().lower() in ("null", "none", "", "нет", "нет ответа", "n/a"))
+                else item
+                for item in value
+            ]
+        if isinstance(value, str) and value.strip().lower() in ("null", "none", "", "нет", "нет ответа", "n/a"):
+            return None
         return value
 
 
@@ -239,3 +409,80 @@ class ComparisonMatrixResponse(BaseModel):
     has_warnings: bool
     warnings: list[str] = []
     source_comparison: list[SourceComparisonItem] = []
+
+
+# ============================================================
+# Token usage schema
+# ============================================================
+
+
+class TokenUsageResponse(BaseModel):
+    used: int
+    limit: int
+    remaining: int
+
+
+# ============================================================
+# Semantic diff & comparison dashboard schemas
+# ============================================================
+
+
+class DiffBlockItem(BaseModel):
+    category: str  # numbers | names | context | instructions | order | synonyms
+    source_text: str
+    variant_text: str
+    description: str
+
+
+class VariantSemanticDiff(BaseModel):
+    variant_number: int
+    similarity: float
+    total_changes: int
+    changed_words: int
+    total_words: int
+    blocks: list[DiffBlockItem] = []
+    change_summary: str = ""
+
+
+class VariantComplianceItem(BaseModel):
+    type: str
+    applied: bool
+    detail: str
+
+
+class VariantCompliance(BaseModel):
+    requested: list[str] = []
+    detected: dict[str, bool] = {}
+    compliance: list[VariantComplianceItem] = []
+    unexpected: list[str] = []
+    score: int = 100
+
+
+class VariantPairDetail(BaseModel):
+    variant_a: int
+    variant_b: int
+    similarity: float
+    summary: str
+    total_changes: int
+    blocks: list[DiffBlockItem] = []
+    answer_a: str | None = None
+    answer_b: str | None = None
+
+
+class ComparisonDashboardResponse(BaseModel):
+    generation_id: int
+    variants_count: int
+    # Tab 1: Source vs Variants
+    source_diffs: list[VariantSemanticDiff] = []
+    # Tab 2: Pairwise matrix
+    pairs: list[VariantPairComparison] = []
+    pair_details: list[VariantPairDetail] = []
+    average_similarity: float = 0.0
+    max_similarity: float = 0.0
+    min_similarity: float = 0.0
+    has_warnings: bool = False
+    warnings: list[str] = []
+    source_comparison: list[SourceComparisonItem] = []
+    # Tab 3: Variation compliance
+    variation_compliance: list[VariantCompliance] = []
+    overall_compliance_score: int = 100

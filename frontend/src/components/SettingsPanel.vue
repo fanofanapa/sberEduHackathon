@@ -47,38 +47,38 @@ const VARIATION_TYPES = [
   {
     key: "number_replace",
     label: "Замена чисел и величин",
-    icon: "🔢",
+    icon: "",
     tip: "Заменить все числа в условии на другие, сохранив тип операций и сложность. Пример: 25 + 17 × 3 → 34 + 26 × 2.",
   },
   {
     key: "order_change",
     label: "Перестановка элементов",
-    icon: "🔀",
+    icon: "",
     tip: "Изменить порядок слагаемых, условий, пунктов списка или вариантов ответов. Структура и логика задачи остаются прежними.",
   },
   {
     key: "synonym_replace",
     label: "Синонимы формулировок",
-    icon: "✏️",
+    icon: "",
     tip: "Заменить глаголы и описательные слова на синонимы: «вычислите» → «найдите значение», «прямоугольник» → «четырёхугольник с прямыми углами». Числа и формулы не меняются.",
   },
   {
     key: "context_change",
     label: "Замена контекста",
-    icon: "🎭",
+    icon: "",
     tip: "Заменить бытовую ситуацию на другую с теми же математическими отношениями: яблоки → апельсины, поезд → автобус. Числа и операции остаются.",
   },
   {
     key: "name_unit_change",
     label: "Имена и единицы",
-    icon: "📏",
+    icon: "",
     tip: "Заменить имена (Аня → Борис), названия (Москва → Казань), единицы измерения (метры → километры) с пересчётом чисел при необходимости.",
   },
   {
     key: "step_reorder",
     label: "Порядок шагов",
-    icon: "↕️",
-    tip: "Изменить порядок подпунктов или шагов в многошаговом задании. Не适用于 одношаговых заданий.",
+    icon: "↕",
+    tip: "Изменить порядок подпунктов или шагов в многошаговом задании. Не применимо к одношаговым заданиям.",
   },
 ];
 
@@ -86,28 +86,28 @@ const PRESETS = [
   {
     key: "all",
     label: "Все типы",
-    icon: "✨",
+    icon: "",
     description: "Максимальное разнообразие: все типы вариации одновременно",
     types: VARIATION_TYPES.map((v) => v.key),
   },
   {
     key: "numbers_only",
     label: "Только числа",
-    icon: "🔢",
+    icon: "",
     description: "Менять только числовые данные, всё остальное без изменений",
     types: ["number_replace"],
   },
   {
     key: "context_only",
     label: "Только контекст",
-    icon: "🎭",
+    icon: "",
     description: "Менять сюжет и имена, числа и структуру сохранять",
     types: ["context_change", "name_unit_change"],
   },
   {
     key: "text_only",
     label: "Только формулировки",
-    icon: "✏️",
+    icon: "",
     description: "Менять слова и порядок, числа и контекст сохранять",
     types: ["synonym_replace", "order_change"],
   },
@@ -242,7 +242,6 @@ function handleSubmit() {
           :title="preset.description"
           @click="applyPreset(preset)"
         >
-          <span class="preset-icon">{{ preset.icon }}</span>
           <span class="preset-label">{{ preset.label }}</span>
         </button>
       </div>
@@ -294,7 +293,6 @@ function handleSubmit() {
           />
           <span class="settings-checkbox-variant"></span>
           <span class="settings-variation-label">
-            <span class="variation-icon">{{ vt.icon }}</span>
             {{ vt.label }}
           </span>
           <span class="tooltip-trigger" :title="vt.tip">

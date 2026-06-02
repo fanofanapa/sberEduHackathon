@@ -1,35 +1,135 @@
 """
-Prompts for LLM-based task variant generation.
+Prompts for LLM-based task variant generation with structured JSON output.
 
 Design principles:
 1. SYSTEM_PROMPT — role + output format + CORE RULE (solve before answering)
-2. Generation prompt — structured steps: analyse → solve → vary → format
-3. Regeneration prompt — focused on creating ONE new variant
-4. Variation instructions — specific, actionable, with examples
+2. Pydantic schemas injected into prompts as JSON schemas
+3. Generation prompt — structured steps: analyse → solve → vary → format
+4. Regeneration prompt — focused on creating ONE new variant
+5. Validation prompt — structured quality assessment with schema
+6. Variation instructions — specific, actionable, with examples
 """
 
+import json
+from typing import Any
+
+from app.schemas import LLMGenerationResponse, LLMRegenerationResponse, LLMValidationResponse
 from app.schemas import VARIATION_TYPES
 
 _Q = '"'  # reusable double-quote char for f-string escaping
 
 
 # ============================================================
-# SYSTEM PROMPT — concise, focused on role and output format
+# Helpers: JSON schema injection for reliable LLM output
+# ============================================================
+
+def _json_schema(model_class) -> str:
+    """Return a compact JSON example of a Pydantic model's schema.
+
+    Instead of a full JSON Schema (which LLMs often struggle with), we generate
+    a human-friendly example with placeholder values. This is much easier for
+    LLMs to follow and produces fewer structural errors.
+    """
+    schema = model_class.model_json_schema()
+    example = _schema_to_example(schema, schema.get("$defs", {}))
+    return json.dumps(example, ensure_ascii=False, indent=2)
+
+
+def _schema_to_example(schema: dict, defs: dict, depth: int = 0) -> Any:
+    """Convert a JSON Schema to a concrete example with placeholder values."""
+    if depth > 5:
+        return "..."
+
+    # Handle $ref references
+    if "$ref" in schema:
+        ref_path = schema["$ref"]
+        # Typical ref: "#/$defs/SomeClass"
+        if ref_path.startswith("#/$defs/"):
+            ref_name = ref_path.split("/")[-1]
+            if ref_name in defs:
+                return _schema_to_example(defs[ref_name], defs, depth + 1)
+        return "..."
+
+    # Handle array
+    if schema.get("type") == "array":
+        items = schema.get("items", {})
+        if "$ref" in items:
+            ref_path = items["$ref"]
+            if ref_path.startswith("#/$defs/"):
+                ref_name = ref_path.split("/")[-1]
+                if ref_name in defs:
+                    return [_schema_to_example(defs[ref_name], defs, depth + 1)]
+        return []
+
+    # Handle object
+    if schema.get("type") == "object":
+        props = schema.get("properties", {})
+        result = {}
+        for key, prop_schema in props.items():
+            if "$ref" in prop_schema:
+                ref_path = prop_schema["$ref"]
+                if ref_path.startswith("#/$defs/"):
+                    ref_name = ref_path.split("/")[-1]
+                    if ref_name in defs:
+                        result[key] = _schema_to_example(defs[ref_name], defs, depth + 1)
+                else:
+                    result[key] = _schema_to_example(prop_schema, defs, depth + 1)
+            elif prop_schema.get("type") == "array":
+                result[key] = _schema_to_example(prop_schema, defs, depth + 1)
+            elif prop_schema.get("type") == "object":
+                result[key] = _schema_to_example(prop_schema, defs, depth + 1)
+            else:
+                result[key] = _scalar_example(prop_schema)
+        return result
+
+    # Handle scalar
+    return _scalar_example(schema)
+
+
+def _scalar_example(schema: dict) -> Any:
+    """Return a placeholder value for a scalar JSON Schema type."""
+    schema_type = schema.get("type")
+    if schema_type == "string":
+        return "..."
+    if schema_type == "integer":
+        return 0
+    if schema_type == "number":
+        return 0.0
+    if schema_type == "boolean":
+        return True
+    if schema_type == "null":
+        return None
+    if schema_type == "array":
+        return []
+    if schema_type == "object":
+        return {}
+    return "..."
+
+
+
+# ============================================================
+# SYSTEM PROMPT — concise, focused on role and structured output
 # ============================================================
 
 SYSTEM_PROMPT = (
-    "Ты — опытный учитель-методист. Создаёшь варианты школьных заданий, "
+    "Ты — опытный учитель-методист и математик. Создаёшь варианты школьных заданий, "
     "точно сохраняя тип, дидактическую цель и уровень сложности.\n\n"
-    "КРИТИЧЕСКИЕ ПРАВИЛА:\n"
-    "1. Для каждого варианта РЕШИ задание пошагово перед тем как записать ответ.\n"
-    "2. Для арифметических выражений — вычисляй КАЖДОЕ действие ОТДЕЛЬНО:\n"
-    "   - Сначала умножение и деление (слева направо).\n"
-    "   - Затем сложение и вычитание.\n"
-    "   - Записывай ПРОМЕЖУТОЧНЫЕ РЕЗУЛЬТАТЫ каждого действия.\n"
-    "3. ОБЯЗАТЕЛЬНО проверь ответ подстановкой обратно в условие.\n"
-    "4. В поле answer пиши ТОЛЬКО итоговый ответ (число или краткий текст), без решения.\n"
-    "5. Если в задании есть формулы ($...$ или $$...$$) — сохраняй LaTeX-синтаксис.\n\n"
-    "Формат ответа — СТРОГО JSON, без markdown-обёрток и пояснений."
+    "КРИТИЧЕСКИЕ ПРАВИЛА (нарушение = неправильный ответ):\n"
+    "1. Для КАЖДОГО варианта сначала РЕШИ задание ПОЛНОСТЬЮ, потом запиши ответ.\n"
+    "2. Для арифметики считай каждое действие ОТДЕЛЬНО и записывай промежуточные результаты.\n"
+    "   Пример: 252 ÷ 7 + 18 × 12 = 36 + 216 = 252. Ответ: 252.\n"
+    "3. Для уравнений — вырази неизвестное и ПОДСТАВЬ обратно для проверки.\n"
+    "   Пример: 3x + 5 = 20 → x = 5 → 3×5 + 5 = 20 ✓. Ответ: 5.\n"
+    "4. Для формул (S=a×b, T=2π√(LC) и т.д.) — подставь числа и вычисли.\n"
+    "   Пример: T=2×3.14×√(0.3×80×10⁻⁶) = 2×3.14×0.0049 = 0.0308 с.\n"
+    "5. В поле answer пиши ТОЛЬКО итоговый ответ (число или краткий текст), без решения.\n"
+    "6. Если в задании есть формулы ($...$ или $$...$$) — сохраняй LaTeX-синтаксис.\n\n"
+    "ЗАПРЕЩЕНО:\n"
+    "- Не округляй без указания точности.\n"
+    "- Не пропускай единицы измерения, если они есть в условии.\n"
+    "- Не пиши 'примерно' в ответе — дай точное значение или округли до разумного.\n\n"
+    "Формат ответа — СТРОГО JSON, без markdown-обёрток и пояснений.\n"
+    "Соблюдай JSON-схему, переданную в промпте. Все поля обязательны."
 )
 
 
@@ -81,20 +181,15 @@ VARIATION_INSTRUCTIONS = {
         "ПЕРЕСТАНОВКА ШАГОВ В МНОГОШАГОВОМ ЗАДАНИИ.\n"
         "    • Если задание содержит несколько шагов или подпунктов — измени их порядок.\n"
         "    • Логика решения должна позволять решать в любом порядке.\n"
-        "    • Не适用于 одношаговых заданий — для них этот тип вариации не применяется.\n"
+        "    • Для одношаговых заданий этот тип вариации не применяется.\n"
         "    • Пример: «а) Найди периметр. б) Найди площадь» → «а) Найди площадь. б) Найди периметр»."
     ),
 }
 
 
 def _build_variation_block(variation_types: list[str]) -> str:
-    """Build variation instructions block for the prompt.
-
-    The block is designed to be PROMINENT in the prompt — it's the primary
-    instruction for HOW to create different variants, not a secondary rule.
-    """
+    """Build variation instructions block for the prompt."""
     if not variation_types:
-        # All types — comprehensive variation
         lines = [
             "=== СТРАТЕГИЯ ВАРИАЦИИ (применяй ВСЕ подходящие типы) ===",
             "",
@@ -110,7 +205,6 @@ def _build_variation_block(variation_types: list[str]) -> str:
         )
         return "\n".join(lines)
 
-    # Specific types selected — focused variation
     lines = [
         "=== СТРАТЕГИЯ ВАРИАЦИИ (применяй ТОЛЬКО выбранные типы) ===",
         "",
@@ -121,7 +215,6 @@ def _build_variation_block(variation_types: list[str]) -> str:
             lines.append(f"    {VARIATION_INSTRUCTIONS[key]}")
             lines.append("")
 
-    # Add explicit restriction
     excluded = [k for k in VARIATION_TYPES if k not in variation_types]
     if excluded:
         excluded_names = {
@@ -141,13 +234,13 @@ def _build_variation_block(variation_types: list[str]) -> str:
     return "\n".join(lines)
 
 
-# ============================================================
-# Main generation prompt — structured and focused
-# ============================================================
-
 def _wrap_task(text: str) -> str:
     return f"{_Q * 3}\n{text}\n{_Q * 3}"
 
+
+# ============================================================
+# Main generation prompt — with JSON schema
+# ============================================================
 
 def build_generation_prompt(
     source_task: str,
@@ -157,10 +250,17 @@ def build_generation_prompt(
     with_answers: bool,
     variation_types: list[str] | None = None,
 ) -> str:
+    """Build the prompt for generating N variants of a task.
+
+    The prompt includes a JSON schema extracted from the LLMGenerationResponse
+    Pydantic model so the LLM knows exactly what structure to return.
+    """
     answers_block = (
-        'Для каждого варианта включи поле "answer" — ПОЛНЫЙ ПРАВИЛЬНЫЙ ОТВЕТ.\n'
+        'Для каждого варианта включи поле "answer" — ПРАВИЛЬНЫЙ ОТВЕТ.\n'
         "ВАЖНО: СНАЧАЛА самостоятельно реши задание, ПРОВЕРЬ ответ подстановкой, "
-        "и только затем запиши ИТОГОВЫЙ ОТВЕТ в поле answer (число или краткий текст). "
+        "и только затем запиши ИТОГОВЫЙ ОТВЕТ в поле answer.\n"
+        "• Если задание — одно подзадание — answer: строка (число или краткий текст).\n"
+        "• Если задание — несколько подзаданий — answer: массив строк.\n"
         "Не пиши пошаговое решение в ответе — только результат."
         if with_answers
         else 'Для каждого варианта верни поле "answer" со значением null.'
@@ -168,6 +268,7 @@ def build_generation_prompt(
 
     variation_block = _build_variation_block(variation_types or [])
     wrapped = _wrap_task(source_task)
+    schema = _json_schema(LLMGenerationResponse)
 
     return f"""Создай {variants_count} вариантов школьного задания.
 
@@ -204,22 +305,21 @@ def build_generation_prompt(
   5) В поле answer запиши ТОЛЬКО итоговый ответ (без решения).
   6) Если проверка не прошла — пересчитай заново.
 
-ВАЖНО: В JSON-ответе НЕ пиши пошаговое решение. Только итоговый ответ в поле "answer".
+═══════════════════════════════════════════════
+ФОРМАТ ОТВЕТА — СТРОГО JSON
+═══════════════════════════════════════════════
 
-Формат JSON (строго, без пояснений):
-{{
-  "analysis": "Тип задания, дидактическая цель, что варьируется, что сохраняется, оценка сложности.",
-  "variants": [
-    {{"number": 1, "task": "Текст варианта", "answer": "Итоговый ответ или null"}},
-    {{"number": 2, "task": "Текст варианта", "answer": "Итоговый ответ или null"}}
-  ]
-}}
+Верни ТОЛЬКО JSON без markdown-обёрток и пояснений.
+Соблюдай следующую JSON-схему:
 
-Ровно {variants_count} элементов в массиве variants.""".strip()
+{schema}
+
+Ровно {variants_count} элементов в массиве variants.
+""".strip()
 
 
 # ============================================================
-# Single variant regeneration prompt — focused
+# Single variant regeneration prompt — with JSON schema
 # ============================================================
 
 def build_single_variant_regeneration_prompt(
@@ -231,10 +331,17 @@ def build_single_variant_regeneration_prompt(
     with_answers: bool,
     variation_types: list[str] | None = None,
 ) -> str:
+    """Build the prompt for regenerating a single variant.
+
+    Uses LLMRegenerationResponse schema for structured output.
+    """
     answers_block = (
-        'Включи поле "answer" — ПОЛНЫЙ ПРАВИЛЬНЫЙ ОТВЕТ.\n'
+        'Включи поле "answer" — ПРАВИЛЬНЫЙ ОТВЕТ.\n'
         "ВАЖНО: СНАЧАЛА реши задание, ПРОВЕРЬ ответ подстановкой, "
-        "затем запиши ИТОГОВЫЙ ОТВЕТ (без пошагового решения)."
+        "затем запиши ИТОГОВЫЙ ОТВЕТ.\n"
+        "• Если задание — одно подзадание — answer: строка.\n"
+        "• Если задание — несколько подзаданий — answer: массив строк.\n"
+        "Не пиши пошаговое решение в ответе — только результат."
         if with_answers
         else 'Верни поле "answer" со значением null.'
     )
@@ -259,6 +366,7 @@ def build_single_variant_regeneration_prompt(
 
     variation_block = _build_variation_block(variation_types or [])
     wrapped = _wrap_task(source_task)
+    schema = _json_schema(LLMRegenerationResponse)
 
     return f"""Замени ОДИН вариант в наборе, остальные не трогай.
 
@@ -283,14 +391,71 @@ def build_single_variant_regeneration_prompt(
   2) Примени указанные выше типы вариации.
   3) РЕШИ задание. Для арифметики — считай каждое действие отдельно.
   4) ПРОВЕРЬ: подставь ответ обратно — должно получиться верное равенство.
-  5) В поле answer запиши ТОЛЬКО итоговый ответ (без решения).
+  5) В поле answer запиши ТОЛЬКО итоговый ответ (строка или массив строк для подзаданий).
   6) Если проверка не прошла — пересчитай заново.
 
-Формат JSON (строго, без пояснений):
-{{
-  "variant": {{
-    "number": {variant_number},
-    "task": "Полный текст нового варианта",
-    "answer": "Итоговый ответ или null"
-  }}
-}}""".strip()
+═══════════════════════════════════════════════
+ФОРМАТ ОТВЕТА — СТРОГО JSON
+═══════════════════════════════════════════════
+
+Верни ТОЛЬКО JSON без markdown-обёрток и пояснений.
+Соблюдай следующую JSON-схему:
+
+{schema}
+""".strip()
+
+
+# ============================================================
+# Validation prompt — with JSON schema
+# ============================================================
+
+VALIDATION_PROMPT_TEMPLATE = (
+    "Ты — опытный методист и учитель. Тебе нужно оценить качество сгенерированных вариантов школьного задания.\n\n"
+    "ИСХОДНОЕ ЗАДАНИЕ:\n"
+    '{source_task}\n\n'
+    "ВАРИАНТЫ ДЛЯ ПРОВЕРКИ:\n"
+    "{variants_text}\n\n"
+    "ОЦЕНИ СЛЕДУЮЩИЕ КРИТЕРИИ:\n\n"
+    "1. РЕШАЕМОСТЬ: Каждый вариант должен быть решаемым (иметь однозначный ответ или чёткий способ решения).\n\n"
+    "2. СООТВЕТСТВИЕ СЛОЖНОСТИ: Все варианты должны иметь одинаковую сложность с исходным заданием. Не должно быть ни упрощённых, ни усложнённых вариантов.\n\n"
+    "3. СОХРАНЕНИЕ ТИПА ЗАДАНИЯ: Тип задания (задача, упражнение, тест и т.д.) должен совпадать с исходным.\n\n"
+    "4. РАЗНООБРАЗИЕ: Варианты должны быть достаточно разными, чтобы исключить списывание, но одинаковыми по сложности.\n\n"
+    "5. КОРРЕКТНОСТЬ ОТВЕТОВ: Ответы должны быть правильными и соответствовать заданиям.\n\n"
+    "═══════════════════════════════════════════════\n"
+    "ФОРМАТ ОТВЕТА — СТРОГО JSON\n"
+    "═══════════════════════════════════════════════\n\n"
+    "Верни ТОЛЬКО JSON без markdown-обёрток и пояснений.\n"
+    "Соблюдай следующую JSON-схему:\n\n"
+    "{schema}\n"
+)
+
+
+def build_validation_prompt(source_task: str, variants: list[dict]) -> str:
+    """Build the validation prompt with a JSON schema.
+
+    Uses LLMValidationResponse schema for structured output.
+    """
+    lines = []
+    for v in variants:
+        lines.append(f"\nВариант {v.get('number', '?')}:")
+        lines.append(f"  Задание: {v.get('task', '')}")
+        if v.get('answer'):
+            lines.append(f"  Ответ: {v.get('answer', '')}")
+    variants_text = "\n".join(lines)
+
+    schema = _json_schema(LLMValidationResponse)
+
+    return VALIDATION_PROMPT_TEMPLATE.format(
+        source_task=source_task,
+        variants_text=variants_text,
+        schema=schema,
+    )
+
+
+def build_validation_system_prompt() -> str:
+    """Build the system prompt for validation calls."""
+    return (
+        "Ты — опытный методист и учитель. Оценивай качество заданий "
+        "объективно, строго и подробно. "
+        "Верни результат ТОЛЬКО в JSON без markdown-обёрток и пояснений."
+    )

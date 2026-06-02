@@ -91,28 +91,57 @@ export function renderLatex(text, options = {}) {
   // Уже HTML — пропускаем
   if (/<[a-z]+/.test(text)) return text;
 
-  // Ищем $...$ и $$...$$ и рендерим их
-  return text
-    .replace(/\$\$([\s\S]+?)\$\$/g, (_, formula) => {
-      try {
-        return katex.renderToString(formula.trim(), {
-          displayMode: true,
-          throwOnError,
-        });
-      } catch {
-        return `$${formula}$`;
-      }
-    })
-    .replace(/\$([^\$]+?)\$/g, (_, formula) => {
-      try {
-        return katex.renderToString(formula.trim(), {
-          displayMode,
-          throwOnError,
-        });
-      } catch {
-        return `$${formula}$`;
-      }
-    });
+  // Если есть $...$ — рендерим только их
+  if (/\$/.test(text)) {
+    return text
+      .replace(/\$\$([\s\S]+?)\$\$/g, (_, formula) => {
+        try {
+          return katex.renderToString(formula.trim(), {
+            displayMode: true,
+            throwOnError,
+          });
+        } catch {
+          return `$${formula}$`;
+        }
+      })
+      .replace(/\$([^\$]+?)\$/g, (_, formula) => {
+        try {
+          return katex.renderToString(formula.trim(), {
+            displayMode,
+            throwOnError,
+          });
+        } catch {
+          return `$${formula}$`;
+        }
+      });
+  }
+
+  // Нет $ — оборачиваем LaTeX-команды в $...$ и рендерим
+  if (/\\[a-zA-Z]+/.test(text)) {
+    return `$${text.trim()}$`
+      .replace(/\$\$([\s\S]+?)\$\$/g, (_, formula) => {
+        try {
+          return katex.renderToString(formula.trim(), {
+            displayMode: true,
+            throwOnError,
+          });
+        } catch {
+          return `$${formula}$`;
+        }
+      })
+      .replace(/\$([^\$]+?)\$/g, (_, formula) => {
+        try {
+          return katex.renderToString(formula.trim(), {
+            displayMode,
+            throwOnError,
+          });
+        } catch {
+          return `$${formula}$`;
+        }
+      });
+  }
+
+  return text;
 }
 
 export function detectMathHints(text) {

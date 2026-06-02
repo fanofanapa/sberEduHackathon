@@ -239,12 +239,10 @@ function removeFile(id) {
           v-else-if="uploadedFiles.length >= MAX_FILES"
           class="file-drop-hint"
         >
-          <span class="upload-icon">⚠️</span>
           <span class="upload-text">Достигнут лимит файлов</span>
           <span class="upload-subtext">Удалите файл чтобы загрузить новый</span>
         </div>
         <div v-else class="file-drop-hint">
-          <span class="upload-icon">📄</span>
           <span class="upload-text">
             Перетащите файлы или <strong>нажмите для выбора</strong>
           </span>
@@ -262,8 +260,8 @@ function removeFile(id) {
         >
           <span class="file-status-icon">
             <span v-if="file.loading" class="spinner small"></span>
-            <span v-else-if="file.error">✕</span>
-            <span v-else>✓</span>
+            <span v-else-if="file.error"></span>
+            <span v-else></span>
           </span>
           <span class="file-item-name">{{ file.name }}</span>
           <span
@@ -278,7 +276,7 @@ function removeFile(id) {
             @click.stop="removeFile(file.id)"
             title="Удалить файл"
           >
-            ✕
+            
           </button>
         </li>
       </ul>

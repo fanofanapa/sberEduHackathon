@@ -1,17 +1,54 @@
-import json
+"""
+LLM client with robust JSON parsing via Pydantic schemas.
+
+Key changes:
+- Pydantic models (LLMGenerationResponse, LLMRegenerationResponse) validate LLM output.
+- `json_parser.py` handles markdown wrappers, invalid escapes, truncated braces.
+- Fallback to post-processing fixes (math_checker) after validation.
+- Both mock and real modes return fully validated objects.
+
+Structured output:
+- For OpenAI-compatible providers: uses LangChain json_mode when available.
+- Falls back to raw text + parse_json_robust if structured output fails.
+- GigaChat: always raw text + parse_json_robust (GigaChat API does not support json_mode).
+"""
+
+from __future__ import annotations
+
+import logging
 from typing import Any
 
 import httpx
+from pydantic import BaseModel
 
 from app.config import get_settings
 from app.gigachat_client import get_gigachat_client
+from app.json_parser import parse_json_robust
 from app.prompts import (
     SYSTEM_PROMPT,
     build_generation_prompt,
     build_single_variant_regeneration_prompt,
 )
-from app.schemas import GenerateRequest, GenerateResponse, TaskVariant, TokenUsage
+from app.schemas import (
+    GenerateRequest,
+    GenerateResponse,
+    LLMGenerationResponse,
+    LLMRegenerationResponse,
+    TaskVariant,
+    TokenUsage,
+)
 from app.math_checker import postprocess_variants
+
+logger = logging.getLogger(__name__)
+
+# Graceful degradation if langchain is not installed
+try:
+    from app.langchain_client import _call_llm_structured
+    _LANGCHAIN_AVAILABLE = True
+except ImportError:
+    logger.warning("langchain-openai not installed. Structured output disabled.")
+    _call_llm_structured = None  # type: ignore[assignment, misc]
+    _LANGCHAIN_AVAILABLE = False
 
 
 def _build_chat_completions_url(base_url: str) -> str:
@@ -21,116 +58,135 @@ def _build_chat_completions_url(base_url: str) -> str:
     return f"{base_url}/v1/chat/completions"
 
 
-# -----------------------------------------------------------
-# Robust JSON extraction — handles markdown wrappers,
-# invalid escape sequences (e.g. \$, \d, \x from GigaChat),
-# and truncated output.
-# -----------------------------------------------------------
-
-_VALID_JSON_ESCAPES = frozenset('"\\/bfnrt')
-_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+def _is_gigachat_provider(provider: str) -> bool:
+    return provider.lower() in ("gigachat", "gigachat_api", "gigachat-api", "sber")
 
 
-def _fix_invalid_escapes(text: str) -> str:
-    """Remove backslashes from invalid JSON escape sequences.
+def _parse_response_content(data: dict[str, Any]) -> tuple[str, TokenUsage | None]:
+    content = data["choices"][0]["message"]["content"]
 
-    Valid JSON escapes inside strings: backslash-quote, backslash-backslash,
-    backslash-slash, backslash-b/f/n/r/t, backslash-u followed by 4 hex digits.
-    LLMs (especially GigaChat) often produce backslash-dollar, backslash-d,
-    backslash-x etc. which are NOT valid JSON and cause json.loads to fail.
-    We strip the offending backslash and keep the character.
+    token_usage = None
+    usage = data.get("usage")
+    if usage:
+        prompt_tokens = usage.get("prompt_tokens", 0)
+        # GigaChat (via OpenAI-compatible API) splits prompt into cached and uncached
+        precached = usage.get("precached_prompt_tokens", 0)
+        if precached:
+            prompt_tokens += precached
+        completion_tokens = usage.get("completion_tokens", 0)
+        # Recalculate total because the API may not include precached in total_tokens
+        total_tokens = prompt_tokens + completion_tokens
+        token_usage = TokenUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+
+    return content, token_usage
+
+
+async def _call_llm_raw(
+    messages: list[dict[str, str]],
+    temperature: float = 0.3,
+    max_tokens: int | None = None,
+) -> tuple[str, TokenUsage | None, str]:
+    """Call the LLM (GigaChat or OpenAI-compatible) and return raw text."""
+    settings = get_settings()
+
+    if _is_gigachat_provider(settings.llm_provider):
+        client = get_gigachat_client()
+        kwargs: dict[str, Any] = {}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+
+        response_data = await client.chat_completions(
+            messages=messages,
+            temperature=temperature,
+            **kwargs,
+        )
+        content, token_usage = _parse_response_content(response_data)
+        return content, token_usage, settings.llm_model
+
+    # OpenAI-compatible path
+    url = _build_chat_completions_url(settings.llm_base_url)
+
+    payload: dict[str, Any] = {
+        "model": settings.llm_model,
+        "messages": messages,
+        "temperature": temperature,
+        "top_p": 0.95,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+
+    headers = {
+        "Authorization": f"Bearer {settings.llm_api_key}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(
+        timeout=120,
+        verify=settings.llm_verify_ssl_certs,
+    ) as client:
+        response = await client.post(url, headers=headers, json=payload)
+        response.raise_for_status()
+
+    data = response.json()
+    content, token_usage = _parse_response_content(data)
+    return content, token_usage, settings.llm_model
+
+
+async def call_llm_with_schema(
+    messages: list[dict[str, str]],
+    schema: type[BaseModel],
+    max_tokens: int | None = None,
+) -> tuple[BaseModel, TokenUsage | None, str, str | None]:
+    """Call LLM and return a validated Pydantic model.
+
+    Strategy:
+      - GigaChat: raw text + parse_json_robust (GigaChat does not support json_mode).
+      - OpenAI-compatible: try LangChain structured output (json_mode).
+        If structured output fails, fall back to raw text + parse_json_robust.
+
+    Returns:
+        (parsed_model, token_usage, model_name, raw_text_or_none)
+        raw_text is set only when fallback was used (for debugging).
     """
-    result: list[str] = []
-    i = 0
-    while i < len(text):
-        if text[i] == '\\' and i + 1 < len(text):
-            nxt = text[i + 1]
-            if nxt in _VALID_JSON_ESCAPES:
-                result.append(text[i:i + 2])
-                i += 2
-            elif nxt == 'u' and i + 6 <= len(text):
-                hex_part = text[i + 2:i + 6]
-                if all(c in _HEX_DIGITS for c in hex_part):
-                    result.append(text[i:i + 6])
-                    i += 6
-                else:
-                    result.append(nxt)  # drop the backslash
-                    i += 2
-            else:
-                # Invalid escape — drop the backslash
-                result.append(nxt)
-                i += 2
-        else:
-            result.append(text[i])
-            i += 1
-    return ''.join(result)
+    settings = get_settings()
 
+    if _is_gigachat_provider(settings.llm_provider):
+        content, token_usage, model_name = await _call_llm_raw(
+            messages, temperature=0.1, max_tokens=max_tokens
+        )
+        parsed = parse_json_robust(content, schema)
+        return parsed, token_usage, model_name, content
 
-def _extract_json(text: str) -> dict[str, Any]:
-    """Extract a JSON object from an LLM response string."""
-    cleaned = text.strip()
-
-    # Strip markdown code fences
-    if cleaned.startswith("```json"):
-        cleaned = cleaned[7:].strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned[3:].strip()
-    if cleaned.endswith("```"):
-        cleaned = cleaned[:-3].strip()
-
-    cleaned = _fix_invalid_escapes(cleaned)
-
-    # 1) Try parsing the whole string
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        pass
-
-    # 2) Extract outermost { ... }
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        raise ValueError(f"No JSON object found in response (first 200 chars: {cleaned[:200]})")
-
-    candidate = cleaned[start:end + 1]
-    candidate = _fix_invalid_escapes(candidate)
-
-    try:
-        return json.loads(candidate)
-    except json.JSONDecodeError:
-        pass
-
-    # 3) Try closing unclosed braces
-    open_b = candidate.count("{")
-    close_b = candidate.count("}")
-    if open_b > close_b:
-        candidate += "}" * (open_b - close_b)
+    # OpenAI-compatible: try structured output first
+    if _LANGCHAIN_AVAILABLE and _call_llm_structured is not None:
         try:
-            return json.loads(candidate)
-        except json.JSONDecodeError:
-            pass
+            parsed, token_usage, model_name = await _call_llm_structured(
+                messages, schema, max_tokens=max_tokens
+            )
+            return parsed, token_usage, model_name, None
+        except Exception as e:
+            logger.warning(
+                "Structured output failed for %s: %s. Falling back to raw text.",
+                schema.__name__,
+                e,
+            )
 
-    # 4) Last resort — try to find a parseable prefix
-    for bracket_pos in range(len(candidate) - 1, 0, -1):
-        if candidate[bracket_pos] == '}':
-            prefix = candidate[:bracket_pos + 1]
-            open_b = prefix.count("{")
-            close_b = prefix.count("}")
-            if open_b == close_b:
-                try:
-                    return json.loads(prefix)
-                except json.JSONDecodeError:
-                    pass
-
-    raise ValueError(
-        f"Cannot parse JSON from LLM response.\n"
-        f"First 400 chars: {cleaned[:400]}"
+    # Fallback: raw text + parse_json_robust
+    content, token_usage, model_name = await _call_llm_raw(
+        messages, temperature=0.1, max_tokens=max_tokens
     )
+    parsed = parse_json_robust(content, schema)
+    return parsed, token_usage, model_name, content
 
 
-# -----------------------------------------------------------
-# Mock response (for development / demo without LLM)
-# -----------------------------------------------------------
+# ============================================================
+# Mock responses
+# ============================================================
+
 
 def _build_mock_response(request: GenerateRequest) -> GenerateResponse:
     variants = []
@@ -166,95 +222,33 @@ def _build_mock_response(request: GenerateRequest) -> GenerateResponse:
     )
 
 
-# -----------------------------------------------------------
-# Provider detection
-# -----------------------------------------------------------
-
-def _is_gigachat_provider(provider: str) -> bool:
-    return provider.lower() in ("gigachat", "gigachat_api", "gigachat-api", "sber")
-
-
-# -----------------------------------------------------------
-# Response parser (shared by GigaChat and OpenAI-compatible)
-# -----------------------------------------------------------
-
-def _parse_response_content(
-    data: dict[str, Any], settings
-) -> tuple[str, TokenUsage | None]:
-    content = data["choices"][0]["message"]["content"]
-
-    token_usage = None
-    try:
-        usage = data.get("usage")
-        if usage:
-            token_usage = TokenUsage(
-                prompt_tokens=usage.get("prompt_tokens", 0),
-                completion_tokens=usage.get("completion_tokens", 0),
-                total_tokens=usage.get("total_tokens", 0),
-            )
-    except (KeyError, TypeError, AttributeError):
-        pass
-
-    return content, token_usage
+def _build_mock_single_variant(
+    variant_number: int,
+    source_task: str,
+    with_answers: bool,
+) -> TaskVariant:
+    return TaskVariant(
+        number=variant_number,
+        task=(
+            f"ПЕРЕГЕНЕРИРОВАННЫЙ Вариант {variant_number}. "
+            f"На основе исходного задания: «{source_task}». "
+            f"Измени числовые данные, имена или контекст так, "
+            f"чтобы сохранились тип задания, сложность и способ решения. "
+            f"Это новая версия, отличающаяся от предыдущей."
+        ),
+        answer=(
+            f"Мок-ответ для перегенерированного варианта {variant_number}. "
+            f"Учителю нужно проверить ответ по той же логике, что и в исходном задании."
+            if with_answers
+            else None
+        ),
+    )
 
 
-# -----------------------------------------------------------
-# Unified LLM caller
-# -----------------------------------------------------------
+# ============================================================
+# Public API: generate multiple variants
+# ============================================================
 
-async def _call_llm(
-    messages: list[dict[str, str]],
-    temperature: float = 0.3,
-    max_tokens: int | None = None,
-) -> tuple[str, TokenUsage | None, str]:
-    settings = get_settings()
-
-    if _is_gigachat_provider(settings.llm_provider):
-        client = get_gigachat_client()
-        kwargs: dict[str, Any] = {}
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
-
-        response_data = await client.chat_completions(
-            messages=messages,
-            temperature=temperature,
-            **kwargs,
-        )
-        content, token_usage = _parse_response_content(response_data, settings)
-        return content, token_usage, settings.llm_model
-
-    # OpenAI-compatible path
-    url = _build_chat_completions_url(settings.llm_base_url)
-
-    payload: dict[str, Any] = {
-        "model": settings.llm_model,
-        "messages": messages,
-        "temperature": temperature,
-        "top_p": 0.95,
-    }
-    if max_tokens is not None:
-        payload["max_tokens"] = max_tokens
-
-    headers = {
-        "Authorization": f"Bearer {settings.llm_api_key}",
-        "Content-Type": "application/json",
-    }
-
-    async with httpx.AsyncClient(
-        timeout=120,
-        verify=settings.llm_verify_ssl_certs,
-    ) as client:
-        response = await client.post(url, headers=headers, json=payload)
-        response.raise_for_status()
-
-    data = response.json()
-    content, token_usage = _parse_response_content(data, settings)
-    return content, token_usage, settings.llm_model
-
-
-# -----------------------------------------------------------
-# Public API: generate variants
-# -----------------------------------------------------------
 
 async def generate_task_variants(request: GenerateRequest) -> GenerateResponse:
     settings = get_settings()
@@ -279,64 +273,80 @@ async def generate_task_variants(request: GenerateRequest) -> GenerateResponse:
         {"role": "user", "content": prompt},
     ]
 
+    llm_response = None
+    token_usage = None
+    model_name = None
+    raw_text = None
+
     try:
-        content, token_usage, model_name = await _call_llm(
+        llm_response, token_usage, model_name, raw_text = await call_llm_with_schema(
             messages=messages,
-            temperature=0.1,
+            schema=LLMGenerationResponse,
             max_tokens=8192,
         )
     except httpx.HTTPError as error:
         raise ValueError(f"LLM request failed: {error}") from error
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError(f"Unexpected LLM response format: {error}") from error
+    except ValueError as error:
+        logger.warning("Failed to parse LLM generation response: %s", error)
+        return GenerateResponse(
+            id=None,
+            analysis="Не удалось распарсить JSON-ответ модели. Попробуйте ещё раз.",
+            variants=[],
+            raw_text=raw_text,
+            model_name=settings.llm_model,
+            token_usage=token_usage,
+        )
 
-    try:
-        parsed = _extract_json(content)
-        raw_variants = parsed.get("variants", [])
+    # Convert to TaskVariant objects
+    # Fix: some models return number starting from 0 or with wrong values
+    # We always renumber sequentially to ensure 1-based indexing
+    variants = []
+    for i, item in enumerate(llm_response.variants):
+        variants.append(
+            TaskVariant(
+                number=i + 1,
+                task=item.task,
+                answer=item.answer,
+            )
+        )
 
-        # Convert to TaskVariant objects
+    # Post-process: verify and fix arithmetic/equation answers
+    if variants:
+        variant_dicts = [v.model_dump() for v in variants]
+        # Save original answers before math_checker
+        original_answers = [v.get("answer") for v in variant_dicts]
+        corrected = postprocess_variants(variant_dicts)
+        # Level 3: LLM verification for answers math_checker didn't fix
+        try:
+            from app.answer_verifier import verify_variants_answers
+            corrected = await verify_variants_answers(corrected, original_answers)
+        except ImportError:
+            pass
         variants = [
             TaskVariant(
-                number=item.get("number", idx + 1),
-                task=item.get("task", ""),
-                answer=item.get("answer"),
+                number=c["number"],
+                task=c["task"],
+                answer=c.get("answer"),
             )
-            for idx, item in enumerate(raw_variants)
+            for c in corrected
         ]
 
-        # Post-process: verify and fix arithmetic/equation answers
-        if variants:
-            variant_dicts = [v.model_dump() for v in variants]
-            corrected = postprocess_variants(variant_dicts)
-            for i, c in enumerate(corrected):
-                variants[i] = TaskVariant(
-                    number=c["number"],
-                    task=c["task"],
-                    answer=c.get("answer"),
-                )
-
-        return GenerateResponse(
-            id=None,
-            analysis=parsed.get("analysis", ""),
-            variants=variants,
-            raw_text=content,
-            model_name=model_name,
-            token_usage=token_usage,
-        )
-    except (TypeError, ValueError):
-        return GenerateResponse(
-            id=None,
-            analysis="Не удалось распарсить JSON-ответ модели.",
-            variants=[],
-            raw_text=content,
-            model_name=model_name,
-            token_usage=token_usage,
-        )
+    return GenerateResponse(
+        id=None,
+        analysis=llm_response.analysis,
+        variants=variants,
+        raw_text=raw_text,
+        model_name=model_name,
+        token_usage=token_usage,
+    )
 
 
-# -----------------------------------------------------------
+# ============================================================
 # Public API: regenerate a single variant
-# -----------------------------------------------------------
+# ============================================================
+
 
 async def regenerate_single_variant(
     generation_id: int,
@@ -357,22 +367,7 @@ async def regenerate_single_variant(
         )
 
     if settings.llm_provider == "mock":
-        return TaskVariant(
-            number=variant_number,
-            task=(
-                f"ПЕРЕГЕНЕРИРОВАННЫЙ Вариант {variant_number}. "
-                f"На основе исходного задания: «{source_task}». "
-                f"Измени числовые данные, имена или контекст так, "
-                f"чтобы сохранились тип задания, сложность и способ решения. "
-                f"Это новая версия, отличающаяся от предыдущей."
-            ),
-            answer=(
-                f"Мок-ответ для перегенерированного варианта {variant_number}. "
-                f"Учителю нужно проверить ответ по той же логике, что и в исходном задании."
-                if with_answers
-                else None
-            ),
-        )
+        return _build_mock_single_variant(variant_number, source_task, with_answers)
 
     prompt = build_single_variant_regeneration_prompt(
         source_task=source_task,
@@ -390,23 +385,25 @@ async def regenerate_single_variant(
     ]
 
     try:
-        content, _token_usage, _model_name = await _call_llm(
+        llm_response, _token_usage, _model_name, _raw_text = await call_llm_with_schema(
             messages=messages,
-            temperature=0.1,
+            schema=LLMRegenerationResponse,
             max_tokens=4096,
         )
     except httpx.HTTPError as error:
         raise ValueError(f"LLM request failed: {error}") from error
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError(f"Unexpected LLM response format: {error}") from error
+    except ValueError as parse_error:
+        logger.error("Failed to parse regeneration response: %s", parse_error)
+        raise ValueError(
+            "Не удалось распарсить JSON-ответ модели при перегенерации. "
+            "Возможно, ответ был обрезан или содержит синтаксические ошибки."
+        ) from parse_error
 
-    try:
-        parsed = _extract_json(content)
-        variant_data = parsed.get("variant", {})
-        return TaskVariant(
-            number=variant_data.get("number", variant_number),
-            task=variant_data.get("task", ""),
-            answer=variant_data.get("answer"),
-        )
-    except (TypeError, ValueError):
-        raise ValueError("Не удалось распарсить JSON-ответ модели.")
+    variant = llm_response.variant
+    return TaskVariant(
+        number=variant.number,
+        task=variant.task,
+        answer=variant.answer,
+    )

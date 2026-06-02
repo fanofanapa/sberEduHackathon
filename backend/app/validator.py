@@ -10,13 +10,14 @@ Checks:
 Two modes:
 - Heuristic (fast, no LLM): basic checks on text structure and content
 - LLM-based (slower, more accurate): sends variants to model for quality assessment
+
+Uses Pydantic schemas for structured LLM output validation.
 """
 
 from __future__ import annotations
 
 import asyncio
 import difflib
-import json
 import logging
 import re
 from typing import Any
@@ -24,8 +25,19 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+from app.json_parser import parse_json_robust
+from app.prompts import build_validation_prompt, build_validation_system_prompt
+from app.schemas import LLMValidationResponse
 
 logger = logging.getLogger(__name__)
+
+# Graceful degradation if langchain is not installed
+try:
+    from app.llm_client import call_llm_with_schema
+    _STRUCTURED_AVAILABLE = True
+except ImportError:
+    call_llm_with_schema = None  # type: ignore[assignment, misc]
+    _STRUCTURED_AVAILABLE = False
 
 
 # ============================================================
@@ -275,7 +287,14 @@ def heuristic_validate(
             warnings.extend(answer_issues)
 
         # Check all answers are non-empty
-        all_have_answers = all(v.get("answer", "").strip() for v in variants)
+        def has_answer(answer):
+            if answer is None:
+                return False
+            if isinstance(answer, list):
+                return any(a for a in answer if a)
+            return bool(answer)
+
+        all_have_answers = all(has_answer(v.get("answer")) for v in variants)
         checks["all_answers_present"] = {
             "passed": all_have_answers,
             "detail": "Все варианты содержат ответы" if all_have_answers
@@ -300,76 +319,6 @@ def heuristic_validate(
 # LLM-based validators (slower but more accurate)
 # ============================================================
 
-VALIDATION_PROMPT_TEMPLATE = """Ты — опытный методист и учитель. Тебе нужно оценить качество сгенерированных вариантов школьного задания.
-
-ИСХОДНОЕ ЗАДАНИЕ:
-\"\"\"
-{source_task}
-\"\"\"
-
-ВАРИАНТЫ ДЛЯ ПРОВЕРКИ:
-{variants_text}
-
-ОЦЕНИ СЛЕДУЮЩИЕ КРИТЕРИИ:
-
-1. РЕШАЕМОСТЬ: Каждый вариант должен быть решаемым (иметь однозначный ответ или чёткий способ решения).
-
-2. СООТВЕТСТВИЕ СЛОЖНОСТИ: Все варианты должны иметь одинаковую сложность с исходным заданием. Не должно быть ни упрощённых, ни усложнённых вариантов.
-
-3. СОХРАНЕНИЕ ТИПА ЗАДАНИЯ: Тип задания (задача, упражнение, тест и т.д.) должен совпадать с исходным.
-
-4. РАЗНООБРАЗИЕ: Варианты должны быть достаточно разными, чтобы исключить списывание, но одинаковыми по сложности.
-
-5. КОРРЕКТНОСТЬ ОТВЕТОВ: Ответы должны быть правильными и соответствовать заданиям.
-
-Верни результат строго в JSON без markdown-обёрток:
-{{
-  "checks": {{
-    "solvability": {{"passed": true/false, "score": 0-100, "detail": "подробный комментарий"}},
-    "difficulty_match": {{"passed": true/false, "score": 0-100, "detail": "подробный комментарий"}},
-    "task_type_preserved": {{"passed": true/false, "score": 0-100, "detail": "подробный комментарий"}},
-    "diversity": {{"passed": true/false, "score": 0-100, "detail": "подробный комментарий"}},
-    "answer_correctness": {{"passed": true/false, "score": 0-100, "detail": "подробный комментарий"}}
-  }},
-  "overall_score": 0-100,
-  "passed": true/false,
-  "warnings": ["список предупреждений, если есть"],
-  "recommendations": ["список рекомендаций по улучшению, если есть"]
-}}
-"""
-
-
-def _build_variants_text(variants: list[dict]) -> str:
-    """Build a readable text representation of all variants for LLM review."""
-    lines = []
-    for v in variants:
-        lines.append(f"\nВариант {v.get('number', '?')}:")
-        lines.append(f"  Задание: {v.get('task', '')}")
-        if v.get('answer'):
-            lines.append(f"  Ответ: {v.get('answer', '')}")
-    return "\n".join(lines)
-
-
-def _extract_json(text: str) -> dict:
-    """Extract JSON from LLM response, handling markdown wrappers."""
-    cleaned = text.strip()
-
-    if cleaned.startswith("```json"):
-        cleaned = cleaned.removeprefix("```json").strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.removeprefix("```").strip()
-    if cleaned.endswith("```"):
-        cleaned = cleaned.removesuffix("```").strip()
-
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            return json.loads(cleaned[start:end + 1])
-        raise
-
 
 def _is_gigachat_provider(provider: str) -> bool:
     """Check if the provider is GigaChat (case-insensitive)."""
@@ -385,6 +334,7 @@ async def llm_validate(
     Validate generated variants using LLM assessment.
 
     Returns same structure as heuristic_validate but with LLM-based scoring.
+    Uses Pydantic schema (LLMValidationResponse) for structured output.
     """
     settings = get_settings()
 
@@ -396,79 +346,73 @@ async def llm_validate(
         logger.warning("LLM API not configured, falling back to heuristic validation")
         return heuristic_validate(source_task, variants, with_answers)
 
-    variants_text = _build_variants_text(variants)
-    prompt = VALIDATION_PROMPT_TEMPLATE.format(
-        source_task=source_task,
-        variants_text=variants_text,
-    )
-
+    prompt = build_validation_prompt(source_task, variants)
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "Ты — опытный методист и учитель. Оценивай качество заданий "
-                "объективно, строго и подробно."
-            ),
-        },
+        {"role": "system", "content": build_validation_system_prompt()},
         {"role": "user", "content": prompt},
     ]
 
     try:
-        if _is_gigachat_provider(settings.llm_provider):
-            # GigaChat mode: use OAuth client
-            from app.gigachat_client import get_gigachat_client
-
-            client = get_gigachat_client()
-            response_data = await client.chat_completions(
+        # Use unified structured-output path when available
+        if _STRUCTURED_AVAILABLE and call_llm_with_schema is not None:
+            llm_response, _token_usage, _model_name, _raw_text = await call_llm_with_schema(
                 messages=messages,
-                temperature=0.1,
+                schema=LLMValidationResponse,
+                max_tokens=4096,
             )
-            content = response_data["choices"][0]["message"]["content"]
         else:
-            # OpenAI-compatible mode
-            url = f"{settings.llm_base_url.rstrip('/')}/v1/chat/completions"
-            if settings.llm_base_url.endswith("/v1"):
-                url = f"{settings.llm_base_url}/chat/completions"
+            # Fallback to raw httpx + parse_json_robust
+            if _is_gigachat_provider(settings.llm_provider):
+                from app.gigachat_client import get_gigachat_client
+                client = get_gigachat_client()
+                response_data = await client.chat_completions(
+                    messages=messages,
+                    temperature=0.1,
+                )
+                content = response_data["choices"][0]["message"]["content"]
+            else:
+                url = f"{settings.llm_base_url.rstrip('/')}/v1/chat/completions"
+                if settings.llm_base_url.endswith("/v1"):
+                    url = f"{settings.llm_base_url}/chat/completions"
 
-            payload = {
-                "model": settings.llm_model,
-                "messages": messages,
-                "temperature": 0.1,
-            }
+                payload = {
+                    "model": settings.llm_model,
+                    "messages": messages,
+                    "temperature": 0.1,
+                }
 
-            headers = {
-                "Authorization": f"Bearer {settings.llm_api_key}",
-                "Content-Type": "application/json",
-            }
+                headers = {
+                    "Authorization": f"Bearer {settings.llm_api_key}",
+                    "Content-Type": "application/json",
+                }
 
-            async with httpx.AsyncClient(
-                timeout=90,
-                verify=settings.llm_verify_ssl_certs,
-            ) as client:
-                response = await client.post(url, headers=headers, json=payload)
-                response.raise_for_status()
+                async with httpx.AsyncClient(
+                    timeout=90,
+                    verify=settings.llm_verify_ssl_certs,
+                ) as client:
+                    response = await client.post(url, headers=headers, json=payload)
+                    response.raise_for_status()
 
-            data = response.json()
-            content = data["choices"][0]["message"]["content"]
+                data = response.json()
+                content = data["choices"][0]["message"]["content"]
 
-        parsed = _extract_json(content)
+            llm_response = parse_json_robust(content, LLMValidationResponse)
 
         # Map LLM response to our standard format
-        checks = parsed.get("checks", {})
         checks_mapped = {}
-        for check_name, check_data in checks.items():
+        for check_name, check_data in llm_response.checks.items():
             checks_mapped[check_name] = {
-                "passed": check_data.get("passed", False),
-                "detail": check_data.get("detail", ""),
-                "score": check_data.get("score", 0),
+                "passed": check_data.passed,
+                "detail": check_data.detail,
+                "score": check_data.score,
             }
 
         return {
-            "passed": parsed.get("passed", False),
+            "passed": llm_response.passed,
             "checks": checks_mapped,
-            "warnings": parsed.get("warnings", []),
-            "overall_score": parsed.get("overall_score", 0),
-            "recommendations": parsed.get("recommendations", []),
+            "warnings": llm_response.warnings,
+            "overall_score": llm_response.overall_score,
+            "recommendations": llm_response.recommendations,
             "mode": "llm",
         }
 

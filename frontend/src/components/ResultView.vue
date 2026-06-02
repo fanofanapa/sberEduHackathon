@@ -1,7 +1,8 @@
 <script setup>
 import { computed, ref } from "vue";
-import { updateVariant, exportGeneration, validateGeneration, getComparisonMatrix } from "../api";
+import { updateVariant, exportGeneration } from "../api";
 import { hasMathContent, textToLatex, renderLatex } from "../mathParser";
+import VariantComparisonModal from "./VariantComparisonModal.vue";
 
 const props = defineProps({
   result: {
@@ -46,7 +47,14 @@ const copyText = computed(() => {
       lines.push(variant.task || "");
 
       if (variant.answer) {
-        lines.push(`Ответ: ${variant.answer}`);
+        if (Array.isArray(variant.answer)) {
+          lines.push("Ответы:");
+          variant.answer.forEach((ans, idx) => {
+            lines.push(`  ${idx + 1}. ${ans}`);
+          });
+        } else {
+          lines.push(`Ответ: ${variant.answer}`);
+        }
       }
     });
   }
@@ -67,132 +75,17 @@ async function copyResult() {
 }
 
 // ============================================================
-// Char-level diff: source_task vs variant
+// Comparison Dashboard (replaces separate diff/validation/matrix)
 // ============================================================
 
-const showDiff = ref(false);
-const selectedVariantIdx = ref(0);
+const showComparisonModal = ref(false);
 
-function charDiff(oldStr, newStr) {
-  const m = oldStr.length;
-  const n = newStr.length;
-
-  const MAX_LEN = 3000;
-  if (m > MAX_LEN || n > MAX_LEN) {
-    return wordDiffFallback(oldStr, newStr);
-  }
-
-  const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (oldStr[i - 1] === newStr[j - 1]) {
-        dp[i][j] = dp[i - 1][j - 1] + 1;
-      } else {
-        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
-      }
-    }
-  }
-
-  const ops = [];
-  let i = m, j = n;
-  while (i > 0 || j > 0) {
-    if (i > 0 && j > 0 && oldStr[i - 1] === newStr[j - 1]) {
-      ops.push({ type: "same", char: oldStr[i - 1] });
-      i--;
-      j--;
-    } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      ops.push({ type: "added", char: newStr[j - 1] });
-      j--;
-    } else {
-      ops.push({ type: "removed", char: oldStr[i - 1] });
-      i--;
-    }
-  }
-
-  ops.reverse();
-
-  const segments = [];
-  let last = null;
-  for (const op of ops) {
-    if (last && last.type === op.type) {
-      last.text += op.char;
-    } else {
-      last = { type: op.type, text: op.char };
-      segments.push(last);
-    }
-  }
-
-  return segments;
+function openComparison() {
+  showComparisonModal.value = true;
 }
 
-function wordDiffFallback(oldStr, newStr) {
-  const oldWords = oldStr.split(/\s+/);
-  const newWords = newStr.split(/\s+/);
-  const segments = [];
-
-  const maxLen = Math.max(oldWords.length, newWords.length);
-  for (let i = 0; i < maxLen; i++) {
-    const ow = oldWords[i] || "";
-    const nw = newWords[i] || "";
-    if (ow === nw) {
-      segments.push({ type: "same", text: ow + " " });
-    } else {
-      if (ow) segments.push({ type: "removed", text: ow + " " });
-      if (nw) segments.push({ type: "added", text: nw + " " });
-    }
-  }
-
-  return segments;
-}
-
-const diffTaskSegments = computed(() => {
-  if (!showDiff.value) return null;
-  const source = props.sourceTask || "";
-  const variant = variants.value[selectedVariantIdx.value];
-  if (!variant) return null;
-
-  const variantTask = variant.task || "";
-  return charDiff(source, variantTask);
-});
-
-const diffAnswerSegments = computed(() => {
-  if (!showDiff.value) return null;
-  const variant = variants.value[selectedVariantIdx.value];
-  if (!variant || !variant.answer) return null;
-
-  return [{ type: "added", text: variant.answer }];
-});
-
-const diffStats = computed(() => {
-  if (!diffTaskSegments.value) return null;
-
-  let removed = 0;
-  let added = 0;
-  let same = 0;
-
-  for (const seg of diffTaskSegments.value) {
-    if (seg.type === "removed") removed += seg.text.length;
-    else if (seg.type === "added") added += seg.text.length;
-    else same += seg.text.length;
-  }
-
-  const total = same + removed + added;
-  const similarity = total > 0 ? Math.round((same / total) * 100) : 100;
-
-  return { removed, added, same, similarity };
-});
-
-const variantOptions = computed(() =>
-  variants.value.map((v, i) => ({ index: i, label: `Вариант ${v.number}` }))
-);
-
-function onShowDiff() {
-  showDiff.value = true;
-  selectedVariantIdx.value = 0;
-}
-
-function onHideDiff() {
-  showDiff.value = false;
+function closeComparison() {
+  showComparisonModal.value = false;
 }
 
 async function handleRegenerate(variantNumber) {
@@ -235,13 +128,19 @@ function startEdit(variantNumber) {
   if (!variant) return;
 
   editingVariants.value[variantNumber] = true;
+
+  // Format answer for editing: array → multiline string, string → as-is
+  const answerForEdit = Array.isArray(variant.answer)
+    ? variant.answer.join("\n")
+    : (variant.answer || "");
+
   editOriginals.value[variantNumber] = {
     task: variant.task || "",
-    answer: variant.answer || "",
+    answer: answerForEdit,
   };
   editDrafts.value[variantNumber] = {
     task: variant.task || "",
-    answer: variant.answer || "",
+    answer: answerForEdit,
   };
   editError.value[variantNumber] = "";
 }
@@ -264,9 +163,19 @@ async function saveEdit(variantNumber) {
   editError.value[variantNumber] = "";
 
   try {
+    // Determine answer format: if original was array (multiline), convert back
+    const originalAnswer = editOriginals.value[variantNumber].answer;
+    const wasArray = originalAnswer.includes("\n");
+
+    let answerPayload = draft.answer?.trim() || null;
+    if (wasArray && answerPayload) {
+      const lines = answerPayload.split("\n").map(l => l.trim()).filter(l => l);
+      answerPayload = lines.length > 1 ? lines : lines[0] || null;
+    }
+
     const payload = {
       task: draft.task.trim(),
-      answer: draft.answer?.trim() || null,
+      answer: answerPayload,
     };
 
     const response = await updateVariant(props.result.id, variantNumber, payload);
@@ -315,134 +224,7 @@ function renderAnswerText(text) {
   return renderLatex(latex);
 }
 
-// ============================================================
-// Validation
-// ============================================================
 
-const showValidation = ref(false);
-const validationLoading = ref(false);
-const validationResult = ref(null);
-const validationError = ref("");
-const validationUseLlm = ref(false);
-
-async function runValidation() {
-  if (!props.result?.id) return;
-  validationLoading.value = true;
-  validationError.value = "";
-  validationResult.value = null;
-
-  try {
-    const result = await validateGeneration(props.result.id, validationUseLlm.value);
-    validationResult.value = result;
-    showValidation.value = true;
-  } catch (err) {
-    validationError.value = err.message || "Не удалось выполнить проверку качества.";
-  } finally {
-    validationLoading.value = false;
-  }
-}
-
-function toggleValidation() {
-  if (!showValidation.value) {
-    runValidation();
-  } else {
-    showValidation.value = false;
-  }
-}
-
-const validationScoreColor = computed(() => {
-  if (!validationResult.value) return "";
-  const score = validationResult.value.overall_score;
-  if (score >= 80) return "#2e7d32";
-  if (score >= 60) return "#f57c00";
-  return "#c62828";
-});
-
-const validationScoreLabel = computed(() => {
-  if (!validationResult.value) return "";
-  const score = validationResult.value.overall_score;
-  if (score >= 80) return "Отлично";
-  if (score >= 60) return "Хорошо";
-  if (score >= 40) return "Требует внимания";
-  return "Проблемы";
-});
-
-// ============================================================
-// Comparison Matrix
-// ============================================================
-
-const showMatrix = ref(false);
-const matrixLoading = ref(false);
-const matrixResult = ref(null);
-const matrixError = ref("");
-
-async function runComparison() {
-  if (!props.result?.id) return;
-  matrixLoading.value = true;
-  matrixError.value = "";
-  matrixResult.value = null;
-
-  try {
-    const result = await getComparisonMatrix(props.result.id);
-    matrixResult.value = result;
-    showMatrix.value = true;
-  } catch (err) {
-    matrixError.value = err.message || "Не удалось построить матрицу сравнения.";
-  } finally {
-    matrixLoading.value = false;
-  }
-}
-
-function toggleMatrix() {
-  if (!showMatrix.value) {
-    runComparison();
-  } else {
-    showMatrix.value = false;
-  }
-}
-
-function similarityColor(score) {
-  if (score >= 0.85) return "#c62828";  // too similar
-  if (score >= 0.70) return "#f57c00";  // somewhat similar
-  return "#2e7d32";  // good diversity
-}
-
-function similarityLabel(score) {
-  if (score >= 0.85) return "Слишком похожи";
-  if (score >= 0.70) return "Умеренно похожи";
-  if (score >= 0.50) return "Хорошо";
-  return "Очень разные";
-}
-
-function checkName(key) {
-  const names = {
-    has_task_text: "Текст задания",
-    has_task_structure: "Структура задания",
-    similar_length: "Сопоставимая длина",
-    similar_complexity: "Схожая сложность",
-    unique_variants: "Уникальность вариантов",
-    valid_latex: "Корректность формул",
-    valid_answers: "Корректность ответов",
-    all_answers_present: "Все ответы на месте",
-    solvability: "Решаемость",
-    difficulty_match: "Соответствие сложности",
-    task_type_preserved: "Сохранение типа задания",
-    diversity: "Разнообразие вариантов",
-    answer_correctness: "Правильность ответов",
-  };
-  return names[key] || key;
-}
-
-function conceptLabel(key) {
-  const labels = {
-    numbers: "Числа",
-    names: "Имена",
-    context: "Контекст",
-    order: "Порядок",
-    synonyms: "Синонимы",
-  };
-  return labels[key] || key;
-}
 </script>
 
 <template>
@@ -462,38 +244,12 @@ function conceptLabel(key) {
 
       <div class="header-actions">
         <button
-          v-if="variants.length >= 1 && !showDiff && !showValidation && !showMatrix"
+          v-if="variants.length >= 1 && !showComparisonModal"
           type="button"
-          class="diff-toggle-btn"
-          @click="onShowDiff"
+          class="comparison-dashboard-btn"
+          @click="openComparison"
         >
-          🔍 Сравнить с исходным
-        </button>
-        <button
-          v-if="variants.length >= 1 && !showDiff && !showValidation && !showMatrix"
-          type="button"
-          class="validation-btn"
-          @click="runValidation"
-          :disabled="validationLoading"
-        >
-          ✅ Проверить качество
-        </button>
-        <button
-          v-if="variants.length >= 2 && !showDiff && !showValidation && !showMatrix"
-          type="button"
-          class="matrix-btn"
-          @click="runComparison"
-          :disabled="matrixLoading"
-        >
-          📊 Матрица сравнения
-        </button>
-        <button
-          v-if="showDiff"
-          type="button"
-          class="diff-toggle-btn active"
-          @click="onHideDiff"
-        >
-          ✕ Скрыть сравнение
+          📊 Сравнение вариантов
         </button>
         <button type="button" class="secondary-button" @click="copyResult">
           {{ copied ? "Скопировано" : "Скопировать результат" }}
@@ -532,7 +288,7 @@ function conceptLabel(key) {
           @click="handleExport('docx')"
         >
           <span v-if="exportLoading" class="spinner small"></span>
-          📄 Скачать DOCX
+           Скачать DOCX
         </button>
         <button
           type="button"
@@ -541,338 +297,19 @@ function conceptLabel(key) {
           @click="handleExport('pdf')"
         >
           <span v-if="exportLoading" class="spinner small"></span>
-          📕 Скачать PDF
+           Скачать PDF
         </button>
       </div>
       <p v-if="exportError" class="form-error">{{ exportError }}</p>
     </div>
 
-    <!-- Validation panel -->
-    <div v-if="showValidation" class="validation-panel">
-      <div class="validation-header">
-        <h3>Проверка качества генерации</h3>
-        <div class="validation-controls">
-          <label class="validation-llm-toggle">
-            <input
-              type="checkbox"
-              v-model="validationUseLlm"
-              :disabled="validationLoading"
-            />
-            <span>LLM-проверка (медленнее, но точнее)</span>
-          </label>
-          <button
-            type="button"
-            class="validation-rerun-btn"
-            @click="runValidation"
-            :disabled="validationLoading"
-          >
-            <span v-if="validationLoading" class="spinner small"></span>
-            🔄 Перепроверить
-          </button>
-          <button
-            type="button"
-            class="close-panel-btn"
-            @click="showValidation = false"
-          >
-            ✕ Закрыть
-          </button>
-        </div>
-      </div>
-
-      <div v-if="validationLoading" class="loading-state">
-        <span class="spinner"></span>
-        <span>Проверка качества...</span>
-      </div>
-
-      <div v-else-if="validationError" class="error">
-        {{ validationError }}
-      </div>
-
-      <template v-else-if="validationResult">
-        <!-- Overall score -->
-        <div class="validation-score">
-          <div class="score-circle" :style="{ borderColor: validationScoreColor }">
-            <span class="score-number" :style="{ color: validationScoreColor }">
-              {{ validationResult.overall_score }}
-            </span>
-            <span class="score-label">/ 100</span>
-          </div>
-          <div class="score-info">
-            <span class="score-status" :class="validationResult.passed ? 'passed' : 'failed'">
-              {{ validationResult.passed ? '✅ Проверка пройдена' : '⚠️ Есть замечания' }}
-            </span>
-            <span class="score-label-text">{{ validationScoreLabel }}</span>
-            <span class="score-mode">Режим: {{ validationResult.mode === 'heuristic' ? 'Эвристический (быстрый)' : 'LLM-проверка' }}</span>
-          </div>
-        </div>
-
-        <!-- Individual checks -->
-        <div class="validation-checks">
-          <h4>Детали проверки</h4>
-          <div
-            v-for="(check, name) in validationResult.checks"
-            :key="name"
-            class="check-item"
-            :class="check.passed ? 'check-passed' : 'check-failed'"
-          >
-            <span class="check-icon">{{ check.passed ? '✅' : '❌' }}</span>
-            <div class="check-info">
-              <span class="check-name">{{ checkName(name) }}</span>
-              <span class="check-detail">{{ check.detail }}</span>
-            </div>
-            <span v-if="check.score !== undefined && check.score !== 0" class="check-score">
-              {{ check.score }}/100
-            </span>
-          </div>
-        </div>
-
-        <!-- Warnings -->
-        <div v-if="validationResult.warnings && validationResult.warnings.length" class="validation-warnings">
-          <h4>⚠️ Предупреждения</h4>
-          <ul>
-            <li
-              v-for="(warning, idx) in validationResult.warnings"
-              :key="idx"
-              class="warning-item"
-            >
-              <span class="warning-badge" :class="warning.severity">
-                {{ warning.severity === 'error' ? '🔴' : '🟡' }}
-              </span>
-              <span>
-                <span v-if="warning.variant_numbers && warning.variant_numbers.length">
-                  Варианты {{ warning.variant_numbers.join(', ') }}:
-                </span>
-                {{ warning.issue }}
-              </span>
-            </li>
-          </ul>
-        </div>
-
-        <!-- Recommendations -->
-        <div v-if="validationResult.recommendations && validationResult.recommendations.length" class="validation-recommendations">
-          <h4>💡 Рекомендации</h4>
-          <ul>
-            <li
-              v-for="(rec, idx) in validationResult.recommendations"
-              :key="idx"
-            >
-              {{ rec }}
-            </li>
-          </ul>
-        </div>
-      </template>
-    </div>
-
-    <!-- Comparison matrix panel -->
-    <div v-if="showMatrix" class="matrix-panel">
-      <div class="matrix-header">
-        <h3>Матрица сравнения вариантов</h3>
-        <div class="matrix-controls">
-          <button
-            type="button"
-            class="validation-rerun-btn"
-            @click="runComparison"
-            :disabled="matrixLoading"
-          >
-            🔄 Обновить
-          </button>
-          <button
-            type="button"
-            class="close-panel-btn"
-            @click="showMatrix = false"
-          >
-            ✕ Закрыть
-          </button>
-        </div>
-      </div>
-
-      <div v-if="matrixLoading" class="loading-state">
-        <span class="spinner"></span>
-        <span>Построение матрицы...</span>
-      </div>
-
-      <div v-else-if="matrixError" class="error">
-        {{ matrixError }}
-      </div>
-
-      <template v-else-if="matrixResult">
-        <!-- Summary stats -->
-        <div class="matrix-summary">
-          <div class="summary-item">
-            <span class="summary-label">Среднее сходство</span>
-            <span class="summary-value" :style="{ color: similarityColor(matrixResult.average_similarity) }">
-              {{ (matrixResult.average_similarity * 100).toFixed(1) }}%
-            </span>
-          </div>
-          <div class="summary-item">
-            <span class="summary-label">Макс. сходство</span>
-            <span class="summary-value" :style="{ color: similarityColor(matrixResult.max_similarity) }">
-              {{ (matrixResult.max_similarity * 100).toFixed(1) }}%
-            </span>
-          </div>
-          <div class="summary-item">
-            <span class="summary-label">Мин. сходство</span>
-            <span class="summary-value" :style="{ color: similarityColor(matrixResult.min_similarity) }">
-              {{ (matrixResult.min_similarity * 100).toFixed(1) }}%
-            </span>
-          </div>
-          <div class="summary-item" v-if="matrixResult.has_warnings">
-            <span class="summary-label">⚠️ Предупреждения</span>
-            <span class="summary-value warning">
-              {{ matrixResult.warnings.length }}
-            </span>
-          </div>
-        </div>
-
-        <!-- Warnings list -->
-        <div v-if="matrixResult.has_warnings" class="matrix-warnings">
-          <h4>⚠️ Предупреждения о схожести</h4>
-          <ul>
-            <li v-for="(warning, idx) in matrixResult.warnings" :key="idx">
-              {{ warning }}
-            </li>
-          </ul>
-        </div>
-
-        <!-- Similarity matrix table -->
-        <div class="matrix-table-wrapper">
-          <table class="matrix-table">
-            <thead>
-              <tr>
-                <th>Пара вариантов</th>
-                <th>Сходство</th>
-                <th>Изменённые концепции</th>
-                <th>Различия</th>
-                <th>Статус</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(pair, idx) in matrixResult.pairs" :key="'p' + idx">
-                <td class="pair-label">
-                  В{{ pair.variant_i }} ↔ В{{ pair.variant_j }}
-                </td>
-                <td>
-                  <div class="similarity-bar">
-                    <div
-                      class="similarity-fill"
-                      :style="{
-                        width: (pair.similarity_score * 100) + '%',
-                        backgroundColor: similarityColor(pair.similarity_score)
-                      }"
-                    ></div>
-                    <span class="similarity-value">{{ (pair.similarity_score * 100).toFixed(1) }}%</span>
-                  </div>
-                </td>
-                <td class="concepts-cell">
-                  <span
-                    v-for="concept in pair.changed_concepts"
-                    :key="concept"
-                    class="concept-tag"
-                  >
-                    {{ conceptLabel(concept) }}
-                  </span>
-                </td>
-                <td class="diff-cell">
-                  <span class="diff-stat">Δ{{ pair.word_diff }} сл.</span>
-                  <span class="diff-stat">Δ{{ pair.char_diff }} зн.</span>
-                </td>
-                <td v-if="pair.warning" class="warning-cell">
-                  <span class="warning-text">⚠️ {{ pair.warning }}</span>
-                </td>
-                <td v-else class="ok-cell">
-                  ✅ OK
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <!-- Source comparison -->
-        <div class="source-comparison">
-          <h4>Сравнение с исходным заданием</h4>
-          <div class="source-comp-list">
-            <div
-              v-for="comp in matrixResult.source_comparison"
-              :key="comp.variant_number"
-              class="source-comp-item"
-            >
-              <span class="source-comp-label">Вариант {{ comp.variant_number }}</span>
-              <div class="source-comp-bar">
-                <div
-                  class="source-comp-fill"
-                  :style="{ width: (comp.similarity_to_source * 100) + '%' }"
-                ></div>
-              </div>
-              <span class="source-comp-value">
-                {{ (comp.similarity_to_source * 100).toFixed(1) }}%
-              </span>
-            </div>
-          </div>
-        </div>
-      </template>
-    </div>
-    <div v-if="showDiff && variants.length >= 1" class="diff-panel">
-      <h3>Сравнение: исходное задание vs сгенерированный вариант</h3>
-
-      <!-- Variant selector -->
-      <div class="diff-controls">
-        <div class="diff-select-group">
-          <label>Показать вариант:</label>
-          <select v-model.number="selectedVariantIdx">
-            <option
-              v-for="opt in variantOptions"
-              :key="opt.index"
-              :value="opt.index"
-            >
-              {{ opt.label }}
-            </option>
-          </select>
-        </div>
-      </div>
-
-      <!-- Diff stats -->
-      <div v-if="diffStats" class="diff-stats">
-        <span class="stat-item stat-similarity">
-          Сходство: <strong>{{ diffStats.similarity }}%</strong>
-        </span>
-        <span class="stat-item stat-removed">
-          Удалено символов: <strong>{{ diffStats.removed }}</strong>
-        </span>
-        <span class="stat-item stat-added">
-          Добавлено символов: <strong>{{ diffStats.added }}</strong>
-        </span>
-      </div>
-
-      <!-- Legend -->
-      <div class="diff-legend">
-        <span class="legend-item legend-same">Неизменённый текст</span>
-        <span class="legend-item legend-removed">− Удалён из исходного</span>
-        <span class="legend-item legend-added">+ Добавлен в варианте</span>
-      </div>
-
-      <!-- Char-level diff of task text -->
-      <div class="diff-section">
-        <h4>Текст задания</h4>
-        <div class="diff-content char-diff">
-          <template v-if="diffTaskSegments && diffTaskSegments.length > 0">
-            <span
-              v-for="(seg, i) in diffTaskSegments"
-              :key="i"
-              :class="['char-seg', `char-${seg.type}`]"
-            >{{ seg.text }}</span>
-          </template>
-          <div v-else class="diff-empty">Нет различий</div>
-        </div>
-      </div>
-
-      <!-- Variant answer (shown as added) -->
-      <div v-if="variants[selectedVariantIdx]?.answer" class="diff-section">
-        <h4>Ответ для {{ variants[selectedVariantIdx].number }}-го варианта</h4>
-        <div class="diff-content variant-answer">
-          {{ variants[selectedVariantIdx].answer }}
-        </div>
-      </div>
-    </div>
+    <!-- Variant Comparison Modal -->
+    <VariantComparisonModal
+      v-if="showComparisonModal"
+      :sourceTask="sourceTask"
+      :variants="variants"
+      @close="closeComparison"
+    />
 
     <div v-if="result.analysis" class="result-block">
       <h3>Анализ исходного задания</h3>
@@ -889,9 +326,6 @@ function conceptLabel(key) {
         <div class="variant-header">
           <h3>
             Вариант {{ variant.number }}
-            <span v-if="isEdited(variant)" class="edited-badge" title="Отредактировано">
-              ✏️
-            </span>
           </h3>
           <div class="variant-actions">
             <!-- Edit mode buttons -->
@@ -922,7 +356,7 @@ function conceptLabel(key) {
                 title="Редактировать вариант"
                 @click="startEdit(variant.number)"
               >
-                ✏️ Редактировать
+                 Редактировать
               </button>
               <button
                 type="button"
@@ -930,7 +364,7 @@ function conceptLabel(key) {
                 :disabled="props.loading"
                 @click="handleRegenerate(variant.number)"
               >
-                🔄 Перегенерировать
+                 Перегенерировать
               </button>
             </template>
           </div>
@@ -966,7 +400,16 @@ function conceptLabel(key) {
 
           <div v-if="variant.answer" class="answer">
             <strong>Ответ:</strong>
-            <p v-html="renderAnswerText(variant.answer)"></p>
+            <template v-if="Array.isArray(variant.answer)">
+              <ol class="answer-list">
+                <li
+                  v-for="(ans, idx) in variant.answer"
+                  :key="idx"
+                  v-html="renderAnswerText(ans)"
+                ></li>
+              </ol>
+            </template>
+            <p v-else v-html="renderAnswerText(variant.answer)"></p>
           </div>
         </template>
       </article>
